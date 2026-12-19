@@ -102,6 +102,7 @@ export function isSameOriginRequest(req: Request): boolean {
 export function getSystemSecurityStatus() {
   const hasCreem = Boolean(process.env.CREEM_API_KEY);
   const hasStripe = Boolean(process.env.STRIPE_SECRET_KEY);
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY);
   const hasFal = Boolean(process.env.FAL_KEY);
   const hasOpenAi = Boolean(process.env.OPENAI_API_KEY);
   const hasRedis = isRedisConfigured();
@@ -109,9 +110,15 @@ export function getSystemSecurityStatus() {
 
   return {
     paymentProvider: hasCreem ? "creem" : hasStripe ? "stripe" : "none",
-    aiProvider: hasFal ? "fal" : hasOpenAi ? "openai" : "none",
+    aiProvider: hasGemini
+      ? "gemini"
+      : hasFal
+      ? "fal"
+      : hasOpenAi
+      ? "openai"
+      : "none",
     paymentsLive: (hasCreem || hasStripe) && hasRedis && hasSecret,
-    aiLive: (hasFal || hasOpenAi) && hasRedis && hasSecret,
+    aiLive: (hasGemini || hasFal || hasOpenAi) && hasRedis && hasSecret,
     ledgerReady: hasRedis && hasSecret,
   };
 }

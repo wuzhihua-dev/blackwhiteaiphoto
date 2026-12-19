@@ -31,13 +31,109 @@ function mapOpenAiSize(ar: string): string {
   return "1024x1536";
 }
 
-function parseDataUrl(dataUrl: string): { mime: string; buffer: Buffer } | null {
+function parseDataUrl(
+  dataUrl: string
+): { mime: string; base64: string; buffer: Buffer } | null {
   const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
   if (!match) return null;
   return {
     mime: match[1],
+    base64: match[2],
     buffer: Buffer.from(match[2], "base64"),
   };
+}
+
+/**
+ * Calls Google Gemini native image editing (`generateContent` with `responseModalities: ["TEXT", "IMAGE"]`).
+ * Supports explicit `GEMINI_IMAGE_MODEL` override or falls through current Nano Banana / Flash Image model IDs.
+ */
+async function generateWithGemini(params: {
+  apiKey: string;
+  prompt: string;
+  mime: string;
+  base64: string;
+  aspectRatio: string;
+}): Promise<{ imageUrl: string; modelUsed: string } | { error: string }> {
+  const candidateModels = process.env.GEMINI_IMAGE_MODEL
+    ? [process.env.GEMINI_IMAGE_MODEL]
+    : [
+        "gemini-2.5-flash-image",
+        "gemini-3.1-flash-image",
+        "gemini-nano-banana-3",
+        "gemini-2.0-flash-exp-image-generation",
+      ];
+
+  const arInstruction =
+    params.aspectRatio === "1:1"
+      ? " Compose in a clean 1:1 square aspect ratio."
+      : params.aspectRatio === "9:16"
+      ? " Compose in a vertical 9:16 full-screen portrait aspect ratio."
+      : " Compose in a vertical 4:5 editorial portrait aspect ratio.";
+
+  let lastError = "Gemini image generation failed.";
+
+  for (const model of candidateModels) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent`;
+
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": params.apiKey,
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                inlineData: {
+                  mimeType: params.mime,
+                  data: params.base64,
+                },
+              },
+              {
+                text: `${params.prompt}${arInstruction}`,
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          responseModalities: ["TEXT", "IMAGE"],
+        },
+      }),
+    });
+
+    const json = await res.json().catch(() => ({}));
+
+    if (!res.ok) {
+      lastError =
+        json?.error?.message || `Gemini HTTP ${res.status} on ${model}`;
+      // If model ID isn't available on this key/region (404), try next candidate
+      if (res.status === 404) continue;
+      return { error: lastError };
+    }
+
+    const parts = json?.candidates?.[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      for (const part of parts) {
+        const inline = part?.inlineData || part?.inline_data;
+        if (inline?.data) {
+          const outMime = inline.mimeType || inline.mime_type || "image/png";
+          return {
+            imageUrl: `data:${outMime};base64,${inline.data}`,
+            modelUsed: model,
+          };
+        }
+      }
+    }
+
+    lastError = `Gemini model ${model} returned no image output.`;
+  }
+
+  return { error: lastError };
 }
 
 export async function POST(req: Request) {
@@ -62,14 +158,15 @@ export async function POST(req: Request) {
       );
     }
 
+    const geminiKey = process.env.GEMINI_API_KEY;
     const falKey = process.env.FAL_KEY;
     const openAiKey = process.env.OPENAI_API_KEY;
-    if (!falKey && !openAiKey) {
+    if (!geminiKey && !falKey && !openAiKey) {
       return NextResponse.json(
         {
           code: "AI_NOT_CONFIGURED",
           error:
-            "Cloud AI GPU provider is not configured yet. Add FAL_KEY in Vercel environment variables.",
+            "Cloud AI provider is not configured yet. Add GEMINI_API_KEY (or FAL_KEY) in Vercel environment variables.",
         },
         { status: 503 }
       );
@@ -113,10 +210,10 @@ export async function POST(req: Request) {
       );
     }
 
-    // 3. ATOMIC server-side check & debit BEFORE calling fal.ai:
+    // 3. ATOMIC server-side check & debit BEFORE calling upstream AI APIs:
     //    - Per-IP rate limit (6/min)
     //    - Global daily spend circuit breaker (default 100/day ≈ $4 max/day)
-    //    - Atomic wallet credit balance check + DECRBY (zero concurrent race condition!)
+    //    - Atomic wallet credit balance check + DECRBY (zero concurrent double-spend!)
     const ip = getClientIp(req);
     const reservation = await atomicReserveCredit({
       walletId,
@@ -156,15 +253,48 @@ export async function POST(req: Request) {
       );
     }
 
-    // Credit is now safely reserved server-side; refund automatically if upstream fails
     reservedWalletId = walletId;
     reservedCost = style.creditsCost;
 
     const prompt = style.buildPrompt(customName);
     let generatedImageUrl: string | null = null;
-    let usedProvider: "fal" | "openai" = "fal";
+    let usedProvider: "gemini" | "fal" | "openai" = "gemini";
 
-    if (falKey) {
+    // Priority 1: Google Gemini Native Image Editing (Nano Banana / Flash Image)
+    if (geminiKey) {
+      usedProvider = "gemini";
+      const parsed = parseDataUrl(imageDataUrl);
+      if (!parsed) {
+        await atomicRefundCredit(walletId, style.creditsCost);
+        reservedWalletId = null;
+        return NextResponse.json(
+          { error: "Invalid image format." },
+          { status: 400 }
+        );
+      }
+
+      const gem = await generateWithGemini({
+        apiKey: geminiKey,
+        prompt,
+        mime: parsed.mime,
+        base64: parsed.base64,
+        aspectRatio,
+      });
+
+      if ("error" in gem) {
+        const refundedBal = await atomicRefundCredit(walletId, style.creditsCost);
+        reservedWalletId = null;
+        return NextResponse.json(
+          {
+            credits: refundedBal,
+            error: `${gem.error} (Your credit was automatically refunded.)`,
+          },
+          { status: 502 }
+        );
+      }
+      generatedImageUrl = gem.imageUrl;
+    } else if (falKey) {
+      // Priority 2: fal.ai FLUX Kontext Pro
       usedProvider = "fal";
       const falRes = await fetch("https://fal.run/fal-ai/flux-pro/kontext", {
         method: "POST",
@@ -199,6 +329,7 @@ export async function POST(req: Request) {
       }
       generatedImageUrl = falJson.images[0].url;
     } else if (openAiKey) {
+      // Priority 3: OpenAI gpt-image-1
       usedProvider = "openai";
       const parsed = parseDataUrl(imageDataUrl);
       if (!parsed) {
@@ -259,7 +390,6 @@ export async function POST(req: Request) {
       );
     }
 
-    // Success — keep credit deducted!
     reservedWalletId = null;
     return NextResponse.json({
       ok: true,
