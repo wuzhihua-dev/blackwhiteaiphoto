@@ -1,39 +1,64 @@
 import { NextResponse } from "next/server";
 import { getCreditPack } from "@/lib/plans";
-import { readWallet, writeWallet } from "@/lib/credits";
+import {
+  getClientIp,
+  getOrCreateWalletId,
+  isSameOriginRequest,
+  isWalletSecretConfigured,
+} from "@/lib/credits";
+import {
+  atomicClaimOrder,
+  checkIpRateLimit,
+  isRedisConfigured,
+} from "@/lib/redis";
 
 /**
  * Verifies a completed Creem or Stripe checkout session server-side,
- * prevents replay attacks, and tops up the user's HMAC-signed credit wallet.
+ * locks the order globally in Redis (100% preventing cross-browser replay),
+ * and credits the user's server-side wallet.
  */
 export async function POST(req: Request) {
   try {
+    if (!isSameOriginRequest(req)) {
+      return NextResponse.json({ error: "Forbidden origin." }, { status: 403 });
+    }
+
+    // Fail closed if server-side ledger or signing secret isn't configured!
+    if (!isRedisConfigured() || !isWalletSecretConfigured()) {
+      return NextResponse.json(
+        {
+          error:
+            "Server-side credit ledger is not configured yet (requires Upstash Redis + CREDITS_SECRET).",
+        },
+        { status: 503 }
+      );
+    }
+
+    const ip = getClientIp(req);
+    const allowed = await checkIpRateLimit("verify", ip, 12);
+    if (!allowed) {
+      return NextResponse.json(
+        { error: "Too many verification attempts. Please wait a minute." },
+        { status: 429 }
+      );
+    }
+
     const body = await req.json().catch(() => ({}));
     const provider = body?.provider as string | undefined;
     const sessionId = (body?.sessionId || body?.checkoutId) as string | undefined;
-    const fallbackPackId = body?.packId as string | undefined;
 
-    if (!sessionId) {
+    if (!sessionId || sessionId.length > 160) {
       return NextResponse.json(
-        { error: "Missing checkout session ID." },
+        { error: "Missing or invalid checkout session ID." },
         { status: 400 }
       );
     }
 
-    const wallet = await readWallet();
-    if (wallet.redeemed.includes(sessionId)) {
-      return NextResponse.json({
-        alreadyRedeemed: true,
-        credits: wallet.credits,
-        addedCredits: 0,
-        message: "Credits for this order are already in your wallet.",
-      });
-    }
-
     let verifiedPaid = false;
-    let packId = fallbackPackId || "creator";
+    let verifiedPackId: string | null = null;
+    let canonicalOrderKey = `${provider || "unknown"}:${sessionId}`;
 
-    // Verify with Stripe
+    // 1. Verify directly against Stripe API (never trust client-supplied packId)
     if (provider === "stripe" && process.env.STRIPE_SECRET_KEY) {
       const res = await fetch(
         `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(
@@ -43,16 +68,18 @@ export async function POST(req: Request) {
           headers: {
             Authorization: `Bearer ${process.env.STRIPE_SECRET_KEY}`,
           },
+          cache: "no-store",
         }
       );
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.payment_status === "paid") {
+      if (res.ok && data.payment_status === "paid" && data.id) {
         verifiedPaid = true;
-        if (data.metadata?.packId) packId = data.metadata.packId;
+        verifiedPackId = data.metadata?.packId || null;
+        canonicalOrderKey = `stripe:${data.id}`;
       }
     }
 
-    // Verify with Creem
+    // 2. Verify directly against Creem API (never trust client-supplied packId)
     if (provider === "creem" && process.env.CREEM_API_KEY) {
       const creemBase =
         process.env.CREEM_TEST_MODE === "true"
@@ -65,12 +92,28 @@ export async function POST(req: Request) {
           headers: {
             "x-api-key": process.env.CREEM_API_KEY,
           },
+          cache: "no-store",
         }
       );
       const data = await res.json().catch(() => ({}));
-      if (res.ok && (data.status === "completed" || data.status === "paid")) {
+      if (
+        res.ok &&
+        (data.status === "completed" || data.status === "paid") &&
+        data.id
+      ) {
         verifiedPaid = true;
-        if (data.metadata?.packId) packId = data.metadata.packId;
+        // Trust metadata or match product_id strictly against our env-configured product IDs
+        verifiedPackId = data.metadata?.packId || null;
+        if (!verifiedPackId && data.product?.id) {
+          if (data.product.id === process.env.CREEM_PRODUCT_STARTER_ID) {
+            verifiedPackId = "starter";
+          } else if (data.product.id === process.env.CREEM_PRODUCT_CREATOR_ID) {
+            verifiedPackId = "creator";
+          } else if (data.product.id === process.env.CREEM_PRODUCT_STUDIO_ID) {
+            verifiedPackId = "studio";
+          }
+        }
+        canonicalOrderKey = `creem:${data.id}`;
       }
     }
 
@@ -84,20 +127,24 @@ export async function POST(req: Request) {
       );
     }
 
-    const pack = getCreditPack(packId);
-    const addedCredits = pack?.credits ?? 20;
+    const pack = getCreditPack(verifiedPackId || "starter");
+    const creditsToAdd = pack?.credits ?? 20;
+    const walletId = await getOrCreateWalletId();
 
-    const updated = {
-      credits: wallet.credits + addedCredits,
-      redeemed: [...wallet.redeemed, sessionId],
-      updatedAt: Date.now(),
-    };
-    await writeWallet(updated);
+    const claim = await atomicClaimOrder(canonicalOrderKey, walletId, creditsToAdd);
+    if (!claim.claimed) {
+      return NextResponse.json({
+        alreadyRedeemed: true,
+        credits: claim.totalCredits,
+        addedCredits: 0,
+        message: "Credits for this order have already been redeemed.",
+      });
+    }
 
     return NextResponse.json({
       verified: true,
-      addedCredits,
-      credits: updated.credits,
+      addedCredits: creditsToAdd,
+      credits: claim.totalCredits,
       packName: pack?.name ?? "AI Credit Pack",
     });
   } catch {

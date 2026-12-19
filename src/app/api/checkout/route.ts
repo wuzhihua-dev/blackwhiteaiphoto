@@ -1,5 +1,11 @@
 import { NextResponse } from "next/server";
 import { getCreditPack } from "@/lib/plans";
+import {
+  getClientIp,
+  isSameOriginRequest,
+  isWalletSecretConfigured,
+} from "@/lib/credits";
+import { checkIpRateLimit, isRedisConfigured } from "@/lib/redis";
 
 function getOrigin(req: Request): string {
   const envUrl = process.env.NEXT_PUBLIC_SITE_URL;
@@ -11,6 +17,31 @@ function getOrigin(req: Request): string {
 
 export async function POST(req: Request) {
   try {
+    if (!isSameOriginRequest(req)) {
+      return NextResponse.json({ error: "Forbidden origin." }, { status: 403 });
+    }
+
+    // Never accept real money until the server-side anti-replay Redis ledger is connected!
+    if (!isRedisConfigured() || !isWalletSecretConfigured()) {
+      return NextResponse.json(
+        {
+          code: "LEDGER_NOT_CONFIGURED",
+          error:
+            "Checkout is paused until the server credit ledger (Upstash Redis + CREDITS_SECRET) is connected in Vercel.",
+        },
+        { status: 503 }
+      );
+    }
+
+    const ip = getClientIp(req);
+    const allowed = await checkIpRateLimit("checkout", ip, 10);
+    if (!allowed) {
+      return NextResponse.json(
+        { error: "Too many checkout requests. Please wait a minute." },
+        { status: 429 }
+      );
+    }
+
     const body = await req.json().catch(() => ({}));
     const packId = typeof body?.packId === "string" ? body.packId : "creator";
     const pack = getCreditPack(packId);

@@ -1,99 +1,117 @@
 import crypto from "crypto";
 import { cookies } from "next/headers";
+import { getServerCredits, isRedisConfigured } from "./redis";
 
-const COOKIE_NAME = "bw_studio_wallet";
+const COOKIE_NAME = "bw_wid";
 
-export interface WalletPayload {
-  credits: number;
-  /** Keep track of redeemed checkout session IDs to prevent double-claiming */
-  redeemed: string[];
-  updatedAt: number;
+function getSigningSecret(): string | null {
+  const secret = process.env.CREDITS_SECRET;
+  if (secret && secret.length >= 16) return secret;
+  // Never fall back to a public hardcoded secret in production!
+  if (process.env.NODE_ENV !== "production") {
+    return "local-dev-only-unsigned-wallet-secret";
+  }
+  return null;
 }
 
-function getSigningSecret(): string {
-  return (
-    process.env.CREDITS_SECRET ||
-    process.env.CREEM_API_KEY ||
-    process.env.STRIPE_SECRET_KEY ||
-    "bw-studio-dev-fallback-secret-change-in-prod"
-  );
+export function isWalletSecretConfigured(): boolean {
+  return Boolean(getSigningSecret());
 }
 
-function sign(data: string): string {
-  return crypto
-    .createHmac("sha256", getSigningSecret())
-    .update(data)
-    .digest("base64url");
+function sign(value: string, secret: string): string {
+  return crypto.createHmac("sha256", secret).update(value).digest("base64url");
 }
 
-export function encodeWallet(payload: WalletPayload): string {
-  const safePayload: WalletPayload = {
-    credits: Math.max(0, Math.floor(payload.credits)),
-    // Retain up to 25 most recent redeemed order IDs to keep cookie compact
-    redeemed: payload.redeemed.slice(-25),
-    updatedAt: Date.now(),
-  };
-  const encoded = Buffer.from(JSON.stringify(safePayload), "utf8").toString(
-    "base64url"
-  );
-  const sig = sign(encoded);
-  return `${encoded}.${sig}`;
-}
+function verifyWalletCookie(raw: string | undefined): string | null {
+  const secret = getSigningSecret();
+  if (!secret || !raw || !raw.includes(".")) return null;
 
-export function decodeWallet(raw: string | undefined): WalletPayload {
-  const empty: WalletPayload = { credits: 0, redeemed: [], updatedAt: 0 };
-  if (!raw || !raw.includes(".")) return empty;
+  const [wid, providedSig] = raw.split(".");
+  if (!wid || !providedSig || !/^[a-f0-9-]{36}$/i.test(wid)) return null;
 
-  const [encoded, providedSig] = raw.split(".");
-  if (!encoded || !providedSig) return empty;
-
-  const expectedSig = sign(encoded);
+  const expectedSig = sign(wid, secret);
   const a = Buffer.from(providedSig);
   const b = Buffer.from(expectedSig);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return empty;
+    return null;
   }
-
-  try {
-    const parsed = JSON.parse(
-      Buffer.from(encoded, "base64url").toString("utf8")
-    ) as Partial<WalletPayload>;
-    return {
-      credits: typeof parsed.credits === "number" && parsed.credits > 0 ? Math.floor(parsed.credits) : 0,
-      redeemed: Array.isArray(parsed.redeemed) ? parsed.redeemed.filter((x): x is string => typeof x === "string") : [],
-      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
-    };
-  } catch {
-    return empty;
-  }
+  return wid;
 }
 
-export async function readWallet(): Promise<WalletPayload> {
+/** Reads existing signed opaque walletId (NEVER stores balance in cookie). */
+export async function getWalletId(): Promise<string | null> {
   const store = await cookies();
-  return decodeWallet(store.get(COOKIE_NAME)?.value);
+  return verifyWalletCookie(store.get(COOKIE_NAME)?.value);
 }
 
-export async function writeWallet(payload: WalletPayload): Promise<void> {
+/** Returns existing walletId or mints a new HttpOnly signed walletId cookie. */
+export async function getOrCreateWalletId(): Promise<string> {
+  const secret = getSigningSecret();
+  if (!secret) {
+    throw new Error("CREDITS_SECRET_NOT_CONFIGURED");
+  }
+
+  const existing = await getWalletId();
+  if (existing) return existing;
+
+  const wid = crypto.randomUUID();
+  const signed = `${wid}.${sign(wid, secret)}`;
   const store = await cookies();
-  store.set(COOKIE_NAME, encodeWallet(payload), {
+  store.set(COOKIE_NAME, signed, {
     httpOnly: true,
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
     path: "/",
-    maxAge: 60 * 60 * 24 * 365, // 1 year
+    maxAge: 60 * 60 * 24 * 365,
   });
+  return wid;
 }
 
-export function getPaymentProviderStatus() {
+export async function getCurrentCredits(): Promise<number> {
+  if (!isRedisConfigured()) return 0;
+  const wid = await getWalletId();
+  if (!wid) return 0;
+  return getServerCredits(wid);
+}
+
+export function getClientIp(req: Request): string {
+  const forwarded = req.headers.get("x-forwarded-for");
+  if (forwarded) return forwarded.split(",")[0]?.trim() || "unknown";
+  return req.headers.get("x-real-ip") || "unknown";
+}
+
+/** Basic same-origin check to block cross-site CSRF triggers against paid APIs */
+export function isSameOriginRequest(req: Request): boolean {
+  const secFetchSite = req.headers.get("sec-fetch-site");
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+  const origin = req.headers.get("origin");
+  const host = req.headers.get("host");
+  if (origin && host) {
+    try {
+      const parsed = new URL(origin);
+      return parsed.host === host;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function getSystemSecurityStatus() {
   const hasCreem = Boolean(process.env.CREEM_API_KEY);
   const hasStripe = Boolean(process.env.STRIPE_SECRET_KEY);
   const hasFal = Boolean(process.env.FAL_KEY);
   const hasOpenAi = Boolean(process.env.OPENAI_API_KEY);
+  const hasRedis = isRedisConfigured();
+  const hasSecret = isWalletSecretConfigured();
 
   return {
     paymentProvider: hasCreem ? "creem" : hasStripe ? "stripe" : "none",
     aiProvider: hasFal ? "fal" : hasOpenAi ? "openai" : "none",
-    paymentsLive: hasCreem || hasStripe,
-    aiLive: hasFal || hasOpenAi,
+    paymentsLive: (hasCreem || hasStripe) && hasRedis && hasSecret,
+    aiLive: (hasFal || hasOpenAi) && hasRedis && hasSecret,
+    ledgerReady: hasRedis && hasSecret,
   };
 }
